@@ -1,30 +1,20 @@
 from __future__ import annotations
 
-import os
 from sc2.bot_ai import BotAI
+from sc2.ids.ability_id import AbilityId
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.ids.upgrade_id import UpgradeId
 from sc2.position import Point2
-from sc2.unit import Unit, UnitOrder
+from sc2.unit import Unit
 from sc2.units import Units
 
-# Safe protobuf monkey patch for unknown abilities across all run pathways
-_orig_from_proto = UnitOrder.from_proto
+from bot.common import (
+    IGNORED_UNIT_TYPES,
+    TOWNHALL_TYPES,
+    install_safe_unit_order_patch,
+)
 
-
-@classmethod
-def _safe_from_proto(cls, proto, bot_object):
-    if proto.ability_id not in bot_object.game_data.abilities:
-        target = None
-        if proto.HasField("target_world_space_pos"):
-            target = Point2.from_proto(proto.target_world_space_pos)
-        elif proto.HasField("target_unit_tag"):
-            target = proto.target_unit_tag
-        return cls(bot_object.game_data.abilities[1], target, proto.progress)
-    return _orig_from_proto(proto, bot_object)
-
-
-UnitOrder.from_proto = _safe_from_proto
+install_safe_unit_order_patch()
 
 from bot.army_director import ArmyDirector
 from bot.economy_manager import EconomyManager
@@ -32,7 +22,7 @@ from bot.production_manager import ProductionManager
 from bot.scout_manager import ScoutManager
 from bot.strategy_manager import StrategyManager
 
-IGNORED = {UnitTypeId.LARVA, UnitTypeId.EGG}
+IGNORED = IGNORED_UNIT_TYPES
 
 
 class AlphaStarWannabe(BotAI):
@@ -66,16 +56,21 @@ class AlphaStarWannabe(BotAI):
         self.saving_for_nexus_stall_count: int = 0
         self.saving_for_nexus_total_stall_time: float = 0.0
         self.max_bases_taken: int = 1
+        self.supply_blocked_seconds: float = 0.0
+        self._last_step_time: float = 0.0
 
         # Debug chat cooldowns
         self.last_debug_chat_time: dict[str, float] = {}
+        self.last_debug_strategy: str | None = None
+        self.last_debug_defending: bool | None = None
+        self.last_debug_attacking: bool | None = None
 
         # Mop-up / opponent concede stall detection
         self.mop_up_start_time: float | None = None
         self.mop_up_stall: bool = False
         self.opponent_functionally_defeated: bool = False
 
-    def debug_chat(self, category: str, message: str, team_only: bool = True):
+    async def debug_chat(self, category: str, message: str, team_only: bool = True):
         """Emits throttled debug chat to stdout and in-game chat."""
         cur = self.time
         last_t = self.last_debug_chat_time.get(category, -999.0)
@@ -83,27 +78,88 @@ class AlphaStarWannabe(BotAI):
             self.last_debug_chat_time[category] = cur
             log_msg = f"[{category}] {message}"
             print(f"[CHAT DEBUG @ {self.time_formatted}] {log_msg}")
-            # Non-blocking async dispatch when loop is running
-            try:
-                self.actions.append(self.chat_send(f"[{category}] {message}", team_only=team_only))
-            except Exception:
-                pass
+            await self.chat_send(f"[{category}] {message}", team_only=team_only)
+
+    async def report_debug_transitions(self):
+        strategy = self.strategy_manager.timing_phase_name
+        if strategy != self.last_debug_strategy:
+            self.last_debug_strategy = strategy
+            await self.debug_chat("STRATEGY", f"Build path: {strategy}")
+
+        defending = self.army_director.base_defense_active
+        if defending != self.last_debug_defending:
+            previous_defending = self.last_debug_defending
+            self.last_debug_defending = defending
+            if defending:
+                await self.debug_chat("DEFENSE", "Base defense engaged")
+            elif previous_defending is not None:
+                await self.debug_chat("DEFENSE", "Base defense cleared")
+
+        attacking = self.army_director.attacking
+        if attacking != self.last_debug_attacking:
+            previous_attacking = self.last_debug_attacking
+            self.last_debug_attacking = attacking
+            if attacking:
+                await self.debug_chat("ATTACK", "Army attack launched")
+            elif previous_attacking is not None:
+                await self.debug_chat("ATTACK", "Army attack ended")
 
     async def on_start(self):
         await self.chat_send("GL HF. Multi-manager neural combat matrix initialized.")
 
     def can_afford(self, item_id, check_supply_cost: bool = True) -> bool:
-        """While saving for a Nexus, only spend minerals above its cost."""
-        exempt = {UnitTypeId.NEXUS, UnitTypeId.PROBE, UnitTypeId.PYLON, UnitTypeId.ASSIMILATOR, UnitTypeId.SHIELDBATTERY}
-        if self.economy_manager.saving_for_nexus and item_id not in exempt:
+        """Reserve Nexus minerals for non-essential spending while saving."""
+        exempt = {
+            UnitTypeId.NEXUS,
+            UnitTypeId.PROBE,
+            UnitTypeId.PYLON,
+            UnitTypeId.ASSIMILATOR,
+            UnitTypeId.SHIELDBATTERY,
+            AbilityId.BUILD_INTERCEPTORS,
+        }
+        if (
+            self.economy_manager.saving_for_nexus
+            and not self.economy_manager.has_urgent_military_need()
+            and item_id not in exempt
+        ):
             cost = self.calculate_cost(item_id)
             minerals = getattr(cost, "minerals", 0)
             if minerals and self.minerals - minerals < 400:
                 return False
         return super().can_afford(item_id, check_supply_cost)
 
+    def select_build_worker(self, pos: Unit | Point2, force: bool = False) -> Unit | None:
+        scout_tag = self.scout_manager.scout_tag
+        if scout_tag is None:
+            return super().select_build_worker(pos, force)
+
+        workers = self.workers.filter(lambda worker: worker.tag != scout_tag)
+        if not workers:
+            return None
+        nearby_workers = workers.filter(lambda worker: (worker.is_gathering or worker.is_idle) and worker.distance_to(pos) < 20)
+        if nearby_workers:
+            workers = nearby_workers
+
+        build_eligible_abilities = {
+            AbilityId.MOVE,
+            AbilityId.HARVEST_GATHER,
+            AbilityId.HARVEST_RETURN,
+        }
+        for worker in workers.sorted_by_distance_to(pos).prefer_idle:
+            if worker.tag not in self.unit_tags_received_action and (
+                not worker.orders
+                or (len(worker.orders) == 1 and worker.orders[0].ability.id in build_eligible_abilities)
+            ):
+                return worker
+        return workers.random if force else None
+
     async def on_step(self, iteration: int):
         self.iteration = iteration
+        if self._last_step_time > 0.0 and self.time > self._last_step_time:
+            dt = self.time - self._last_step_time
+            if self.supply_left <= 0 and self.supply_cap < 200:
+                self.supply_blocked_seconds += dt
+        self._last_step_time = self.time
         if self.townhalls.amount > self.max_bases_taken:
             self.max_bases_taken = self.townhalls.amount
 
@@ -113,32 +169,30 @@ class AlphaStarWannabe(BotAI):
         await self.strategy_manager.on_step(iteration)
         await self.production_manager.on_step(iteration)
         await self.army_director.on_step(iteration)
+        await self.report_debug_transitions()
 
         # 2. Mop-Up / Opponent Defeated Telemetry Detection (without forcing self-leave)
-        enemy_townhall_types = {
-            UnitTypeId.COMMANDCENTER,
-            UnitTypeId.ORBITALCOMMAND,
-            UnitTypeId.PLANETARYFORTRESS,
-            UnitTypeId.NEXUS,
-            UnitTypeId.HATCHERY,
-            UnitTypeId.LAIR,
-            UnitTypeId.HIVE,
-        }
-        visible_enemy_th = self.enemy_structures.filter(lambda s: s.type_id in enemy_townhall_types)
+        visible_enemy_th = self.enemy_structures.filter(lambda s: s.type_id in TOWNHALL_TYPES)
         known_th = [
             t for t, _, _ in self.scout_manager.get_active_structures(ttl=180.0)
-            if t in enemy_townhall_types
+            if t in TOWNHALL_TYPES
         ]
         has_enemy_bases = bool(visible_enemy_th or known_th)
         has_enemy_threats = bool(self.threats() or self.scout_manager.get_active_units(ttl=60.0))
 
-        if self.time > 300.0 and not has_enemy_bases and not has_enemy_threats:
+        if (
+            self.time > 300.0
+            and self.scout_manager.enemy_base_seen
+            and self.scout_manager.enemy_base_search_complete
+            and not has_enemy_bases
+            and not has_enemy_threats
+        ):
             if self.mop_up_start_time is None:
                 self.mop_up_start_time = self.time
             elif self.time - self.mop_up_start_time >= 60.0:
                 self.mop_up_stall = True
                 self.opponent_functionally_defeated = True
-                self.debug_chat("MOP_UP", f"Opponent functionally defeated @ {self.time_formatted}. Sweeping remaining structures.")
+                await self.debug_chat("MOP_UP", f"Opponent functionally defeated @ {self.time_formatted}. Sweeping remaining structures.")
         else:
             self.mop_up_start_time = None
 
@@ -157,12 +211,8 @@ class AlphaStarWannabe(BotAI):
             self.prism_announced = True
             await self.chat_send("Warp Prism deployed. Forward phasing operational.")
 
-        # 6. Real-time APM Tracking & Reporting
+        # 6. Real-time APM Tracking
         self.total_action_count += len(self.actions)
-        if self.time > 5 and iteration - self.last_apm_report_iteration >= 112:
-            self.last_apm_report_iteration = iteration
-            apm = (self.total_action_count / self.time) * 60
-            # APM log periodic
 
     def log_game_status_60s(self):
         if self.time - self.last_60s_log_time >= 60.0:
@@ -181,13 +231,8 @@ class AlphaStarWannabe(BotAI):
                     army_types[u.type_id.name] = army_types.get(u.type_id.name, 0) + 1
             army_comp_str = ", ".join(f"{count} {name}" for name, count in sorted(army_types.items())) or "No army"
 
-            # 3. Known enemy composition (from memory ledger)
-            known_enemies = {}
-            for type_id, _, _ in self.scout_manager.seen_enemy_units.values():
-                known_enemies[type_id.name] = known_enemies.get(type_id.name, 0) + 1
-            for type_id, _, _ in self.scout_manager.seen_enemy_structures.values():
-                known_enemies[type_id.name] = known_enemies.get(type_id.name, 0) + 1
-            known_enemy_str = ", ".join(f"{count} {name}" for name, count in sorted(known_enemies.items())) or "None scouted"
+            # Keep expired sightings visible as history, never as current tactical intel.
+            known_enemy_str = self.scout_manager.get_enemy_composition_status()
 
             # 4. Current tactical plan & scout opening directive
             timing_directive = self.strategy_manager.timing_phase_name
@@ -222,7 +267,11 @@ class AlphaStarWannabe(BotAI):
             print(f"  • Known Enemy Composition: {known_enemy_str}")
             print(f"  • Current Plan: {current_plan}")
             print(f"  • Launch Diagnostics: {launch_diag}")
-            print(f"  • Bank: Minerals {self.minerals} | Gas {self.vespene} | Upgrades: {len(self.state.upgrades)}")
+            apm = (self.total_action_count / self.time) * 60 if self.time > 0 else 0.0
+            print(
+                f"  • Bank: Minerals {self.minerals} | Gas {self.vespene} | Upgrades: {len(self.state.upgrades)} | "
+                f"Supply Blocked: {self.supply_blocked_seconds:.1f}s | APM: {apm:.0f}"
+            )
             print("=" * 70 + "\n")
 
     def record_telemetry(self):

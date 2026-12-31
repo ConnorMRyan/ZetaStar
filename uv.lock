@@ -269,6 +269,15 @@ wheels = [
 ]
 
 [[package]]
+name = "ladder"
+version = "0.4.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/20/6f/0126732e7e354f28b818bed81bdb5ef6e59a46de1789d5af5afc0195654c/ladder-0.4.1.tar.gz", hash = "sha256:2726cefe16ffbde98361bac184580b634bcea1cc741f18dea3da7c090d930f6a", size = 9903, upload-time = "2014-07-27T00:20:09.56Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6c/ea/88345ac968cae3a9cd44ec39f0a9283cc5724659631f7b500526d337dd53/ladder-0.4.1-py2.py3-none-any.whl", hash = "sha256:969b060fbb6fadf5c67839bd15973a1e2760fd67652ea508a8906e351724b079", size = 9017, upload-time = "2014-07-27T00:20:06.661Z" },
+]
+
+[[package]]
 name = "loguru"
 version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -643,10 +652,14 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "burnysc2" },
+    { name = "ladder" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "burnysc2", specifier = ">=7.3.0" }]
+requires-dist = [
+    { name = "burnysc2", specifier = ">=7.3.0" },
+    { name = "ladder", specifier = ">=0.4.1" },
+]
 
 [[package]]
 name = "scipy"

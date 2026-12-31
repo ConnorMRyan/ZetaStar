@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+.idea/
+replays/
+*.SC2Replay
+*.zip

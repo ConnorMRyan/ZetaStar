@@ -53,7 +53,6 @@ class StrategyManager:
         self.threat_ling_bane_swarm: bool = False
 
         # Target composition quotas
-        self.target_composition: dict[UnitTypeId, float] = {}
         self.desired_observers: int = 1
         self.target_colossi: int = 0
         self.target_immortals: int = 2
@@ -68,6 +67,13 @@ class StrategyManager:
     async def on_step(self, iteration: int):
         self.evaluate_threats()
         self.update_target_composition()
+
+    def get_effective_archon_target(self) -> int:
+        target = self.target_archons
+        if target <= 0 or self.bot.minerals < 1500 or self.bot.vespene < 1000:
+            return target
+        extra_archons = min(2, 1 + (self.bot.vespene - 1000) // 600)
+        return target + extra_archons
 
     def evaluate_threats(self):
         """Read scout ledger and active game state to set/clear threat flags and update build paths."""
@@ -162,22 +168,40 @@ class StrategyManager:
 
         # 0.4 Bio & Swarm
         if enemy_race == Race.Terran:
-            terran_bio = {
-                UnitTypeId.BARRACKS,
-                UnitTypeId.BARRACKSREACTOR,
-                UnitTypeId.BARRACKSTECHLAB,
+            terran_bio_units = {
                 UnitTypeId.MARINE,
                 UnitTypeId.MARAUDER,
                 UnitTypeId.MEDIVAC,
             }
-            self.threat_bio = (
-                any(t in terran_bio for t, _, _ in active_structures)
-                or any(t in terran_bio for t, _, _ in active_units)
-                or (not self.threat_mech_armored and self.bot.time > 180)
-            )
+            terran_mech_units = {
+                UnitTypeId.SIEGETANK,
+                UnitTypeId.SIEGETANKSIEGED,
+                UnitTypeId.THOR,
+                UnitTypeId.CYCLONE,
+                UnitTypeId.HELLION,
+                UnitTypeId.HELLIONTANK,
+            }
+            observed_bio = sum(1 for t, _, _ in active_units if t in terran_bio_units)
+            observed_mech = sum(1 for t, _, _ in active_units if t in terran_mech_units)
+            if observed_bio or observed_mech:
+                self.threat_bio = observed_bio > observed_mech
+                self.threat_mech_armored = observed_mech >= observed_bio
+            else:
+                terran_bio_structures = {
+                    UnitTypeId.BARRACKS,
+                    UnitTypeId.BARRACKSREACTOR,
+                    UnitTypeId.BARRACKSTECHLAB,
+                }
+                self.threat_bio = not self.threat_mech_armored and (
+                    any(t in terran_bio_structures for t, _, _ in active_structures)
+                    or self.bot.time > 180
+                )
         elif enemy_race == Race.Zerg:
             zerg_hydra_bio = {UnitTypeId.HYDRALISKDEN, UnitTypeId.HYDRALISK}
-            self.threat_bio = any(t in zerg_hydra_bio for t, _, _ in active_units)
+            self.threat_bio = (
+                any(t in zerg_hydra_bio for t, _, _ in active_units)
+                or any(t in zerg_hydra_bio for t, _, _ in active_structures)
+            )
 
             zerg_swarm = {UnitTypeId.BANELINGNEST, UnitTypeId.BANELING, UnitTypeId.ZERGLING}
             swarm_count = sum(1 for t, _, _ in active_units if t in zerg_swarm)
@@ -254,7 +278,11 @@ class StrategyManager:
         ready_bases = self.bot.townhalls.ready.amount
 
         # Observers: army lead + base/lane patrol against stealth
-        self.desired_observers = 2 if (self.threat_cloak_or_mines or self.threat_lurkers) else 1
+        self.desired_observers = (
+            2
+            if self.threat_cloak_or_mines or self.threat_lurkers or game_time >= 360.0 or ready_bases >= 3
+            else 1
+        )
 
         # Reset composition counts
         self.target_colossi = 0
@@ -280,8 +308,19 @@ class StrategyManager:
             self.max_zealot_share = 0.40
             return
 
-        # 1. Heavy Air (BCs, Carriers, Void Rays, Tempests, Broods)
-        if self.threat_heavy_air:
+        # 1. Lurkers are an immediate detection and armored-unit priority, even with other air tech present.
+        if enemy_race == Race.Zerg and self.threat_lurkers:
+            self.target_colossi = 0
+            self.target_immortals = 5
+            self.target_high_templars = 2 if game_time > 460 else 0
+            self.target_archons = 4
+            self.target_tempests = 2 if ready_bases >= 3 else 0
+            self.target_stalkers = 6 if ready_bases >= 3 else 10
+            self.desired_observers = 2
+            self.max_zealot_share = 0.30
+
+        # 2. Heavy Air (BCs, Carriers, Void Rays, Tempests, Broods)
+        elif self.threat_heavy_air:
             # Archons + Blink Stalkers early/mid -> Tempests vs capital / Carriers / Void Rays, hard cap on Zealots
             self.target_colossi = 0
             self.target_immortals = 1
@@ -293,7 +332,7 @@ class StrategyManager:
             self.target_stalkers = 10
             self.max_zealot_share = 0.15  # Hard cap on Zealots vs Air
 
-        # 2. Terran Bio (Marine/Marauder/Medivac/Mines)
+        # 3. Terran Bio (Marine/Marauder/Medivac/Mines)
         elif enemy_race == Race.Terran and (self.threat_bio or not self.threat_mech_armored):
             # Colossus (Thermal Lance) + Chargelots + HT (Storm) -> Archons, backed by Observers + Sentry
             self.target_colossi = 2 if game_time > 360 else 1
@@ -303,7 +342,7 @@ class StrategyManager:
             self.target_stalkers = 6 if game_time > 480 else 10  # Shift gas from stalkers into Colossi/Storm
             self.max_zealot_share = 0.40
 
-        # 3. Terran Mech (Tanks/Thors/Hellions)
+        # 4. Terran Mech (Tanks/Thors/Hellions)
         elif enemy_race == Race.Terran and (self.threat_mech_armored or self.threat_siege_tanks):
             # Immortals + Chargelots + Blink early/mid -> transition to Tempests/Carriers against Thor/Tank clumps
             self.target_colossi = 0
@@ -314,7 +353,7 @@ class StrategyManager:
             self.target_stalkers = 6 if ready_bases >= 3 else 10
             self.max_zealot_share = 0.35
 
-        # 4. Zerg Swarm (Ling/Bane/Hydra)
+        # 5. Zerg Swarm (Ling/Bane/Hydra)
         elif enemy_race == Race.Zerg and (self.threat_ling_bane_swarm or self.threat_bio):
             # Colossi or Storm/Archons + Chargelots buffer (avoid pure Stalker/Immortal into swarm)
             self.target_colossi = 2 if game_time > 400 else 1
@@ -324,19 +363,17 @@ class StrategyManager:
             self.target_stalkers = 6 if game_time > 450 else 10
             self.max_zealot_share = 0.40
 
-        # 5. Zerg Roach/Ravager/Lurker
-        elif enemy_race == Race.Zerg and (self.threat_lurkers or self.threat_mech_armored):
-            # Immortals + Archons + Tempests (zoning/breaking sieged Lurkers) + 2+ Observers
+        # 6. Zerg Roach/Ravager
+        elif enemy_race == Race.Zerg and self.threat_mech_armored:
+            # Immortals + Archons against armored ground units
             self.target_colossi = 0
             self.target_immortals = 5
             self.target_high_templars = 2 if game_time > 460 else 0
             self.target_archons = 4
-            self.target_tempests = 2 if (self.threat_lurkers and ready_bases >= 3) else 0
             self.target_stalkers = 6 if ready_bases >= 3 else 10
-            self.desired_observers = 2
             self.max_zealot_share = 0.30
 
-        # 6. PvP Gateway/Robo/Immortal
+        # 7. PvP Gateway/Robo/Immortal
         elif enemy_race == Race.Protoss:
             # Immortals + Archons + Chargelots with enough Blink Stalkers to contest air/prism control
             self.target_colossi = 1 if game_time > 460 else 0
@@ -347,7 +384,7 @@ class StrategyManager:
             self.target_stalkers = 8 if ready_bases >= 3 else 12
             self.max_zealot_share = 0.35
 
-        # 7. Default timeline / Unscouted
+        # 8. Default timeline / Unscouted
         else:
             if game_time < 360:
                 self.target_colossi = 0

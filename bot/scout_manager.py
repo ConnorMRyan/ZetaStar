@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.position import Point2
 
+from bot.common import TOWNHALL_TYPES
+
 if TYPE_CHECKING:
     from bot.alphastar_wannabe import AlphaStarWannabe
 
@@ -16,14 +18,30 @@ class ScoutManager:
     def __init__(self, bot: AlphaStarWannabe):
         self.bot = bot
         self.scout_tag: int | None = None
-        self.scout_died_time: float = -999.0  # Cooldown tracker so we don't immediately send a new probe
+        self.scout_died_time: float = -999.0
+        self.probe_scout_dispatched: bool = False
+        self.probe_scout_start_time: float | None = None
+        self.probe_scout_timeout: float = 180.0
+        self.last_probe_end_reason: str | None = None
+        self.last_probe_log_reason: str | None = None
+        self.enemy_natural_confirmed: bool = False
+        self.natural_confirmation_logged: bool = False
+        self.observer_recon_started_at: float | None = None
         self.probe_waypoints: list[Point2] = []
         self.current_waypoint_idx: int = 0
 
         # Memory ledger: tag -> (type_id, position, time_last_seen)
         self.seen_enemy_structures: dict[int, tuple[UnitTypeId, Point2, float]] = {}
         self.seen_enemy_units: dict[int, tuple[UnitTypeId, Point2, float]] = {}
+        self.last_seen_enemy_structures: dict[int, tuple[UnitTypeId, float]] = {}
+        self.last_seen_enemy_units: dict[int, tuple[UnitTypeId, float]] = {}
         self.enemy_expansion_locations: list[Point2] = []
+        self.enemy_main_location: Point2 | None = None
+        self.enemy_base_seen: bool = False
+        self.enemy_base_locations: set[Point2] = set()
+        self.cleared_enemy_base_locations: set[Point2] = set()
+        self.enemy_base_search_complete: bool = False
+        self._sorted_expansion_origin: Point2 | None = None
 
         # Scouting Intelligence & Timing Directives
         self.enemy_natural_time: float | None = None
@@ -43,12 +61,8 @@ class ScoutManager:
         self.enemy_robo_count: int = 0
         self.enemy_dark_shrine_seen: bool = False
         self.enemy_spire_seen: bool = False
-        self.enemy_twilight_seen: bool = False
 
-        # Tech & composition indicators
-        self.detected_bio: bool = False
-        self.detected_mech_armored: bool = False
-        self.detected_air: bool = False
+        # Cloak indicator (used by observer recon)
         self.detected_cloak: bool = False
 
     async def on_step(self, iteration: int):
@@ -56,6 +70,7 @@ class ScoutManager:
         self.analyze_enemy_tech()
         await self.scout_probe()
         self.micro_observers()
+        self.micro_hallucinated_phoenixes()
 
     def get_active_structures(self, ttl: float = 180.0) -> list[tuple[UnitTypeId, Point2, float]]:
         cur = self.bot.time
@@ -65,45 +80,105 @@ class ScoutManager:
         cur = self.bot.time
         return [data for data in self.seen_enemy_units.values() if cur - data[2] <= ttl]
 
+    def get_enemy_composition_status(self) -> str:
+        current_sightings = self.get_active_units(ttl=120.0) + self.get_active_structures(ttl=180.0)
+        if current_sightings:
+            counts: dict[str, int] = {}
+            for type_id, _, _ in current_sightings:
+                counts[type_id.name] = counts.get(type_id.name, 0) + 1
+            composition = ", ".join(f"{count} {name}" for name, count in sorted(counts.items()))
+            return f"Current intel: {composition}"
+
+        historical_sightings = list(self.last_seen_enemy_units.values()) + list(self.last_seen_enemy_structures.values())
+        if not historical_sightings:
+            return "None scouted"
+
+        counts = {}
+        for type_id, _ in historical_sightings:
+            counts[type_id.name] = counts.get(type_id.name, 0) + 1
+        latest_seen = max(last_seen for _, last_seen in historical_sightings)
+        age = max(0, int(self.bot.time - latest_seen))
+        composition = ", ".join(f"{count} {name}" for name, count in sorted(counts.items()))
+        return f"Last seen {age}s ago: {composition}"
+
+    def get_enemy_main_location(self) -> Point2 | None:
+        if self.enemy_main_location is not None:
+            return self.enemy_main_location
+
+        enemy_starts = self.bot.enemy_start_locations or []
+        if not enemy_starts:
+            return None
+
+        for type_id, position, _ in self.get_active_structures():
+            closest_start = min(enemy_starts, key=lambda start: position.distance_to(start))
+            if position.distance_to(closest_start) <= 15:
+                self.enemy_main_location = closest_start
+                if type_id in TOWNHALL_TYPES:
+                    self.enemy_base_seen = True
+                return self.enemy_main_location
+        return None
+
     def update_enemy_ledger(self):
         current_time = self.bot.time
-        enemy_main = (
-            self.bot.enemy_start_locations[0]
-            if self.bot.enemy_start_locations
-            else self.bot.game_info.map_center
-        )
 
         # 1. Update structure ledger
+        visible_structure_tags = set()
+        visible_townhalls = []
         for structure in self.bot.enemy_structures:
+            if not structure.is_visible:
+                continue
+            visible_structure_tags.add(structure.tag)
             self.seen_enemy_structures[structure.tag] = (
                 structure.type_id,
                 structure.position,
                 current_time,
             )
+            self.last_seen_enemy_structures[structure.tag] = (structure.type_id, current_time)
+            if structure.type_id in TOWNHALL_TYPES:
+                self.enemy_base_seen = True
+                self.enemy_base_locations.add(structure.position)
+                self.cleared_enemy_base_locations.discard(structure.position)
+                visible_townhalls.append(structure)
 
         # 2. Update unit ledger
+        visible_unit_tags = set()
         for enemy in self.bot.enemy_units:
+            if not enemy.is_visible:
+                continue
+            visible_unit_tags.add(enemy.tag)
             self.seen_enemy_units[enemy.tag] = (
                 enemy.type_id,
                 enemy.position,
                 current_time,
             )
+            self.last_seen_enemy_units[enemy.tag] = (enemy.type_id, current_time)
 
         # 3. Clean up destroyed or expired units/structures
         known_structure_tags = list(self.seen_enemy_structures.keys())
         for tag in known_structure_tags:
             _, pos, _ = self.seen_enemy_structures[tag]
             if self.bot.is_visible(pos):
-                if not any(s.tag == tag for s in self.bot.enemy_structures):
+                if tag not in visible_structure_tags:
                     del self.seen_enemy_structures[tag]
 
         known_unit_tags = list(self.seen_enemy_units.keys())
         for tag in known_unit_tags:
             _, pos, last_seen = self.seen_enemy_units[tag]
-            if self.bot.is_visible(pos) and not any(u.tag == tag for u in self.bot.enemy_units):
+            if self.bot.is_visible(pos) and tag not in visible_unit_tags:
                 del self.seen_enemy_units[tag]
             elif current_time - last_seen > 120.0:
                 del self.seen_enemy_units[tag]
+
+        for position in self.enemy_base_locations:
+            if self.bot.is_visible(position):
+                if any(position.distance_to(townhall.position) < 10 for townhall in visible_townhalls):
+                    self.cleared_enemy_base_locations.discard(position)
+                else:
+                    self.cleared_enemy_base_locations.add(position)
+
+        self.enemy_base_search_complete = bool(self.enemy_base_locations) and (
+            self.enemy_base_locations.issubset(self.cleared_enemy_base_locations)
+        )
 
         # 4. Intelligence & Timing Analysis
         active_structures = self.get_active_structures(ttl=180.0)
@@ -118,7 +193,6 @@ class ScoutManager:
         self.enemy_robo_count = active_types.count(UnitTypeId.ROBOTICSFACILITY)
         self.enemy_dark_shrine_seen = UnitTypeId.DARKSHRINE in active_types
         self.enemy_spire_seen = UnitTypeId.SPIRE in active_types or UnitTypeId.GREATERSPIRE in active_types
-        self.enemy_twilight_seen = UnitTypeId.TWILIGHTCOUNCIL in active_types
 
         # Gas Count & Timing
         gas_types = {UnitTypeId.REFINERY, UnitTypeId.ASSIMILATOR, UnitTypeId.EXTRACTOR}
@@ -127,32 +201,33 @@ class ScoutManager:
             self.enemy_gas_first_seen = current_time
 
         # Enemy Townhall Expansion Tracking (Natural expand timing)
-        townhall_types = {
-            UnitTypeId.COMMANDCENTER,
-            UnitTypeId.ORBITALCOMMAND,
-            UnitTypeId.PLANETARYFORTRESS,
-            UnitTypeId.NEXUS,
-            UnitTypeId.HATCHERY,
-            UnitTypeId.LAIR,
-            UnitTypeId.HIVE,
-        }
+        enemy_main = self.get_enemy_main_location()
+        has_active_natural = False
         for t, pos, time_seen in active_structures:
-            if t in townhall_types and pos.distance_to(enemy_main) > 15:
-                if self.enemy_natural_time is None:
-                    self.enemy_natural_time = time_seen
-                    if time_seen <= 195.0:
-                        self.is_enemy_fast_expand = True
+            if t in TOWNHALL_TYPES and enemy_main is not None:
+                dist_from_main = pos.distance_to(enemy_main)
+                if 15 < dist_from_main <= 60:
+                    has_active_natural = True
+                    if self.enemy_natural_time is None:
+                        self.enemy_natural_time = time_seen
+                        if time_seen <= 195.0:
+                            self.is_enemy_fast_expand = True
+                    self.enemy_natural_confirmed = True
 
         # Proxy Detection: Any enemy tech/production structure closer to our base than enemy main
         my_start = self.bot.start_location
-        for t, pos, _ in active_structures:
-            if t not in townhall_types:
-                if pos.distance_to(my_start) < pos.distance_to(enemy_main) - 15:
-                    self.proxy_detected = True
+        enemy_starts = self.bot.enemy_start_locations or []
+        self.proxy_detected = any(
+            t not in TOWNHALL_TYPES
+            and enemy_starts
+            and pos.distance_to(my_start)
+            < min(pos.distance_to(start) for start in enemy_starts) - 15
+            for t, pos, _ in active_structures
+        )
 
         # Rush / 1-Base Aggression Indicators (requires confirmed aggressive indicators, not just time)
         if 120.0 <= current_time < 330.0:
-            if self.enemy_natural_time is None:
+            if not has_active_natural:
                 has_rush_structures = (
                     self.proxy_detected
                     or self.enemy_dark_shrine_seen
@@ -181,63 +256,8 @@ class ScoutManager:
     def analyze_enemy_tech(self):
         active_structures = self.get_active_structures(ttl=180.0)
         active_units = self.get_active_units(ttl=120.0)
-        seen_structure_types = {t for t, _, _ in active_structures}
-        seen_unit_types = {t for t, _, _ in active_units}
-        all_active = seen_structure_types.union(seen_unit_types)
+        all_active = {t for t, _, _ in active_structures} | {t for t, _, _ in active_units}
 
-        # 1. Bio Detection (Marines, Marauders, Medivacs, Hydralisks)
-        bio_indicators = {
-            UnitTypeId.BARRACKS,
-            UnitTypeId.BARRACKSREACTOR,
-            UnitTypeId.BARRACKSTECHLAB,
-            UnitTypeId.MARINE,
-            UnitTypeId.MARAUDER,
-            UnitTypeId.MEDIVAC,
-            UnitTypeId.HYDRALISK,
-            UnitTypeId.HYDRALISKDEN,
-        }
-        self.detected_bio = any(t in all_active for t in bio_indicators)
-
-        # 2. Mech / Armored Detection (Factory, Armory, Tanks, Thors, Roaches, Immortals, Stalkers)
-        mech_indicators = {
-            UnitTypeId.FACTORY,
-            UnitTypeId.ARMORY,
-            UnitTypeId.SIEGETANK,
-            UnitTypeId.SIEGETANKSIEGED,
-            UnitTypeId.THOR,
-            UnitTypeId.CYCLONE,
-            UnitTypeId.HELLION,
-            UnitTypeId.HELLIONTANK,
-            UnitTypeId.ROACH,
-            UnitTypeId.RAVAGER,
-            UnitTypeId.ULTRALISK,
-            UnitTypeId.ROBOTICSFACILITY,
-            UnitTypeId.IMMORTAL,
-        }
-        self.detected_mech_armored = any(t in all_active for t in mech_indicators)
-
-        # 3. Air Threat Detection
-        air_indicators = {
-            UnitTypeId.STARPORT,
-            UnitTypeId.SPIRE,
-            UnitTypeId.GREATERSPIRE,
-            UnitTypeId.STARGATE,
-            UnitTypeId.FLEETBEACON,
-            UnitTypeId.BANSHEE,
-            UnitTypeId.BATTLECRUISER,
-            UnitTypeId.LIBERATOR,
-            UnitTypeId.CARRIER,
-            UnitTypeId.TEMPEST,
-            UnitTypeId.VOIDRAY,
-            UnitTypeId.ORACLE,
-            UnitTypeId.PHOENIX,
-            UnitTypeId.MUTALISK,
-            UnitTypeId.CORRUPTOR,
-            UnitTypeId.BROODLORD,
-        }
-        self.detected_air = any(t in all_active for t in air_indicators)
-
-        # 4. Cloak / Stealth / Mine Detection
         cloak_indicators = {
             UnitTypeId.DARKSHRINE,
             UnitTypeId.DARKTEMPLAR,
@@ -262,51 +282,44 @@ class ScoutManager:
         if not enemy_start_locs:
             return
 
+        if self.scout_tag is not None or self.scout_died_time > -999.0:
+            self.probe_scout_dispatched = True
+
+        if self.enemy_natural_confirmed and not self.natural_confirmation_logged:
+            await self.log_probe_state("natural_found", "Enemy natural confirmed; probe scouting complete")
+            self.natural_confirmation_logged = True
+
         # Initialize waypoint queue:
         # Prioritize all candidate enemy_start_locations first (crucial for 4-player maps like Honorgrounds/CactusValley),
         # followed by the expansion locations ordered by distance from candidate start locations.
         if not self.probe_waypoints:
             primary_enemy_base = enemy_start_locs[0]
+            known_main = self.get_enemy_main_location()
+            expansion_origin = known_main or (
+                primary_enemy_base if len(enemy_start_locs) == 1 else self.bot.game_info.map_center
+            )
             self.enemy_expansion_locations = sorted(
                 self.bot.expansion_locations_list,
-                key=lambda p: p.distance_to(primary_enemy_base),
+                key=lambda p: p.distance_to(expansion_origin),
             )
             # Waypoints: all enemy start locations first, then expansions
             other_starts = [loc for loc in enemy_start_locs if loc != primary_enemy_base]
             self.probe_waypoints = [primary_enemy_base] + other_starts + self.enemy_expansion_locations
             self.current_waypoint_idx = 0
 
-        # Check if enemy main structure has been confirmed
-        enemy_townhall_types = {
-            UnitTypeId.COMMANDCENTER,
-            UnitTypeId.ORBITALCOMMAND,
-            UnitTypeId.PLANETARYFORTRESS,
-            UnitTypeId.NEXUS,
-            UnitTypeId.HATCHERY,
-            UnitTypeId.LAIR,
-            UnitTypeId.HIVE,
-        }
-        enemy_main_confirmed = any(
-            t in enemy_townhall_types or t in {UnitTypeId.BARRACKS, UnitTypeId.GATEWAY, UnitTypeId.SPAWNINGPOOL}
-            for t, _, _ in self.seen_enemy_structures.values()
-        )
+        # A confirmed natural is permanent scouting evidence, even after its ledger entry expires.
+        scout_complete = self.enemy_natural_confirmed
 
-        # Retry cooldown: if enemy main is NOT yet confirmed, retry with shorter cooldown (~25s)
-        # If enemy main IS confirmed, use longer cooldown (90s)
-        retry_cd = 25.0 if not enemy_main_confirmed else 90.0
-
-        # Send early probe scout around 19-20 supply
-        if (
-            self.bot.supply_workers >= 19
-            and self.scout_tag is None
-            and current_time < 220.0
-            and (current_time - self.scout_died_time >= retry_cd)
-            and (not enemy_main_confirmed or self.enemy_natural_time is None or current_time < 160.0)
-        ):
-            probes = self.bot.workers.gathering
-            if probes:
-                scout = probes.closest_to(self.bot.start_location)
-                self.scout_tag = scout.tag
+        # Send one early probe scout around 19-20 supply; never replace it after loss or timeout.
+        if self.scout_tag is None and not scout_complete and not self.probe_scout_dispatched:
+            if self.bot.supply_workers >= 19:
+                probes = self.bot.workers.gathering
+                if probes:
+                    scout = probes.closest_to(self.bot.start_location)
+                    self.scout_tag = scout.tag
+                    self.probe_scout_dispatched = True
+                    self.probe_scout_start_time = current_time
+                    self.last_probe_log_reason = None
 
         if self.scout_tag is not None:
             scout = self.bot.workers.find_by_tag(self.scout_tag)
@@ -314,21 +327,25 @@ class ScoutManager:
                 # Scout was killed
                 self.scout_tag = None
                 self.scout_died_time = current_time
+                self.probe_scout_start_time = None
+                self.last_probe_end_reason = "probe_lost"
+                await self.log_probe_state("probe_lost", "Probe scout lost")
                 return
 
             # Probe Scout Retirement:
-            # - Retire if both main and natural are confirmed
-            # - DO NOT retire solely on natural_time + 15s if enemy main structure was not confirmed
-            # - Hard safety cap at ~220s so probe always returns before mid-game
-            should_retire = (
-                (enemy_main_confirmed and self.enemy_natural_time is not None and current_time > self.enemy_natural_time + 15.0)
-                or current_time >= 220.0
-                or (enemy_main_confirmed and self.current_waypoint_idx >= len(self.probe_waypoints))
-            )
+            if self.probe_scout_start_time is None:
+                self.probe_scout_start_time = current_time
+            scout_timed_out = current_time - self.probe_scout_start_time >= self.probe_scout_timeout
+            should_retire = scout_complete or scout_timed_out
             if should_retire:
                 self.scout_tag = None
-                if hasattr(self.bot, "debug_chat"):
-                    self.bot.debug_chat("SCOUT", f"Probe scout retired to mining @ {self.bot.time_formatted}")
+                self.scout_died_time = current_time
+                self.probe_scout_start_time = None
+                reason = "natural_found" if scout_complete else "timeout"
+                self.last_probe_end_reason = reason
+                if scout_complete:
+                    self.current_waypoint_idx = 0
+                await self.log_probe_state(reason, f"Probe scout returned to mining @ {self.bot.time_formatted}")
                 if self.bot.townhalls.ready:
                     closest_th = self.bot.townhalls.ready.closest_to(scout)
                     minerals = self.bot.mineral_field.closer_than(10, closest_th)
@@ -350,30 +367,32 @@ class ScoutManager:
                     if self.current_waypoint_idx < len(self.probe_waypoints):
                         target = self.probe_waypoints[self.current_waypoint_idx]
                     else:
-                        if enemy_main_confirmed:
-                            self.scout_tag = None
-                            if self.bot.townhalls.ready:
-                                closest_th = self.bot.townhalls.ready.closest_to(scout)
-                                minerals = self.bot.mineral_field.closer_than(10, closest_th)
-                                if minerals:
-                                    scout.gather(minerals.closest_to(closest_th))
-                            return
-                        else:
-                            # Loop waypoints if not yet confirmed
-                            self.current_waypoint_idx = 0
-                            target = self.probe_waypoints[0]
+                        # Continue cycling until a natural is confirmed and the intel is still current.
+                        self.current_waypoint_idx = 0
+                        target = self.probe_waypoints[0]
                 scout.move(target)
+
+    async def log_probe_state(self, reason: str, message: str):
+        if reason == self.last_probe_log_reason:
+            return
+        self.last_probe_log_reason = reason
+        if hasattr(self.bot, "debug_chat"):
+            await self.bot.debug_chat("SCOUT", f"reason={reason}: {message}")
 
     def micro_observers(self):
         observers = self.bot.units(UnitTypeId.OBSERVER)
         if not observers:
             return
 
-        if not self.bot.enemy_start_locations:
+        enemy_start_locations = self.bot.enemy_start_locations or []
+        if not enemy_start_locations:
             return
 
-        enemy_main = self.bot.enemy_start_locations[0]
-        if not self.enemy_expansion_locations:
+        enemy_main = self.get_enemy_main_location()
+        if enemy_main is None:
+            enemy_main = enemy_start_locations[0] if len(enemy_start_locations) == 1 else self.bot.game_info.map_center
+        if self._sorted_expansion_origin != enemy_main:
+            self._sorted_expansion_origin = enemy_main
             self.enemy_expansion_locations = sorted(
                 self.bot.expansion_locations_list,
                 key=lambda p: p.distance_to(enemy_main),
@@ -400,7 +419,27 @@ class ScoutManager:
                 obs.move(self.bot.retreat_point(obs, air_threats, step=6))
                 continue
 
-            if idx == 0:
+            scout_after_probe_loss = (
+                idx == 0
+                and self.scout_tag is None
+                and self.probe_scout_dispatched
+                and not self.enemy_natural_confirmed
+                and not self.detected_cloak
+            )
+            if scout_after_probe_loss:
+                if self.observer_recon_started_at is None:
+                    self.observer_recon_started_at = self.bot.time
+                recon_waypoints = list(enemy_start_locations)
+                recon_waypoints.extend(
+                    position for position in self.enemy_expansion_locations
+                    if position not in recon_waypoints
+                )
+                target_idx = int((self.bot.time - self.observer_recon_started_at) / 12.0) % len(recon_waypoints)
+                target_pos = recon_waypoints[target_idx]
+                if obs.distance_to(target_pos) > 3.0:
+                    obs.move(target_pos)
+            elif idx == 0:
+                self.observer_recon_started_at = None
                 # Army detector: Lead slightly ahead of army centroid towards enemy
                 lead_pos = army_center.towards(enemy_main, 4)
                 if obs.distance_to(lead_pos) > 2.5:
@@ -413,3 +452,39 @@ class ScoutManager:
                 target_pos = recon_waypoints[target_idx]
                 if obs.distance_to(target_pos) > 3.0:
                     obs.move(target_pos)
+
+    def micro_hallucinated_phoenixes(self):
+        phoenixes = [
+            unit for unit in self.bot.units(UnitTypeId.PHOENIX)
+            if getattr(unit, "is_hallucination", False)
+        ]
+        if not phoenixes:
+            return
+
+        enemy_start_locations = self.bot.enemy_start_locations or []
+        if not enemy_start_locations:
+            return
+
+        enemy_main = self.get_enemy_main_location()
+        origin = enemy_main or (
+            enemy_start_locations[0] if len(enemy_start_locations) == 1 else self.bot.game_info.map_center
+        )
+        if self._sorted_expansion_origin != origin:
+            self._sorted_expansion_origin = origin
+            self.enemy_expansion_locations = sorted(
+                self.bot.expansion_locations_list,
+                key=lambda p: p.distance_to(origin),
+            )
+
+        waypoints = list(enemy_start_locations)
+        for loc in self.enemy_expansion_locations:
+            if loc not in waypoints:
+                waypoints.append(loc)
+        if not waypoints:
+            return
+
+        for idx, phoenix in enumerate(phoenixes):
+            target_idx = int(self.bot.time / 10.0 + idx) % len(waypoints)
+            target_pos = waypoints[target_idx]
+            if phoenix.distance_to(target_pos) > 4.0:
+                phoenix.move(target_pos)

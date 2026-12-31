@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import os
-
-if "SC2PATH" not in os.environ:
-    os.environ["SC2PATH"] = r"Z:\Blizzard\StarCraft II\\"
-
+import zlib
+from datetime import datetime
 from pathlib import Path
+
+os.environ.setdefault("SC2PATH", r"Z:\Blizzard\StarCraft II")
+
 from sc2 import maps
 from sc2.data import Difficulty, Race
 from sc2.main import run_game
@@ -37,6 +38,7 @@ def run_ladder_regression_matrix(
 
     replays_dir = Path("replays")
     replays_dir.mkdir(exist_ok=True)
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     results = []
     print("\n" + "=" * 80)
@@ -49,29 +51,54 @@ def run_ladder_regression_matrix(
             for diff in difficulties:
                 print(f"\n--- Testing on {map_name} vs {enemy_race.name} ({diff.name}) ---")
                 bot = AlphaStarWannabe()
-                replay_file = str(replays_dir / f"Regression_{map_name}_{enemy_race.name}_{diff.name}.SC2Replay")
+                random_seed = zlib.crc32(f"{map_name}|{enemy_race.name}|{diff.name}".encode("utf-8")) & 0x7FFFFFFF
+                replay_file = str(
+                    replays_dir
+                    / f"Regression_{run_id}_{map_name}_{enemy_race.name}_{diff.name}_seed{random_seed}.SC2Replay"
+                )
 
                 actual_map_name = map_name
+                effective_map_key = map_name
                 try:
                     map_obj = maps.get(map_name)
                 except Exception as e:
                     print(f"Map {map_name} not available or failed to load: {e}. Falling back to HonorgroundsLE.")
-                    map_obj = maps.get("HonorgroundsLE")
-                    actual_map_name = "HonorgroundsLE (Fallback)"
+                    try:
+                        map_obj = maps.get("HonorgroundsLE")
+                        effective_map_key = "HonorgroundsLE"
+                        actual_map_name = "HonorgroundsLE (Fallback)"
+                    except Exception as fallback_error:
+                        print(f"Fallback map HonorgroundsLE is also unavailable: {fallback_error}")
+                        map_obj = None
+                        actual_map_name = f"{map_name} (Unavailable)"
 
-                try:
-                    result = run_game(
-                        map_obj,
-                        [
-                            Bot(Race.Protoss, bot),
-                            Computer(enemy_race, diff),
-                        ],
-                        realtime=False,
-                        save_replay_as=replay_file,
+                if effective_map_key != map_name:
+                    random_seed = (
+                        zlib.crc32(f"{effective_map_key}|{enemy_race.name}|{diff.name}".encode("utf-8"))
+                        & 0x7FFFFFFF
                     )
-                except Exception as ex:
-                    print(f"Game run encountered exception: {ex}")
+                    replay_file = str(
+                        replays_dir
+                        / f"Regression_{run_id}_{effective_map_key}_{enemy_race.name}_{diff.name}_seed{random_seed}.SC2Replay"
+                    )
+
+                if map_obj is None:
                     result = "Error"
+                else:
+                    try:
+                        result = run_game(
+                            map_obj,
+                            [
+                                Bot(Race.Protoss, bot),
+                                Computer(enemy_race, diff),
+                            ],
+                            realtime=False,
+                            save_replay_as=replay_file,
+                            random_seed=random_seed,
+                        )
+                    except Exception as ex:
+                        print(f"Game run encountered exception: {ex}")
+                        result = "Error"
 
                 nat_time = (
                     f"{bot.scout_manager.enemy_natural_time:.1f}s"
@@ -93,6 +120,7 @@ def run_ladder_regression_matrix(
                     "map": actual_map_name,
                     "enemy_race": enemy_race.name,
                     "difficulty": diff.name,
+                    "random_seed": random_seed,
                     "result": str(result),
                     "game_length_s": round(bot.time, 1) if hasattr(bot, "time") else 0.0,
                     "bases_taken": getattr(bot, "max_bases_taken", bot.townhalls.amount if hasattr(bot, "townhalls") else 0),
@@ -105,6 +133,7 @@ def run_ladder_regression_matrix(
                     "first_trade": bot.metric_first_major_trade,
                     "opening_plan": timing_phase,
                     "nexus_stalls": nexus_stalls,
+                    "supply_blocked_s": round(getattr(bot, "supply_blocked_seconds", 0.0), 1),
                     "scouted_natural": nat_time,
                     "mop_up_stall": getattr(bot, "mop_up_stall", False),
                     "opponent_functionally_defeated": getattr(bot, "opponent_functionally_defeated", False),
@@ -113,11 +142,12 @@ def run_ladder_regression_matrix(
 
                 print("\n[GAME SUMMARY]")
                 print(f"  Result: {record['result']}")
+                print(f"  Random Seed: {record['random_seed']}")
                 print(f"  Game Length: {record['game_length_s']}s | Max Bases Taken: {record['bases_taken']}")
                 print(f"  Opening Plan Directive: {record['opening_plan']}")
                 print(f"  First Attack Launch: {record['first_attack_launch']}")
                 print(f"  Scouted Enemy Natural: {record['scouted_natural']}")
-                print(f"  Saving-for-Nexus Stalls: {record['nexus_stalls']}")
+                print(f"  Saving-for-Nexus Stalls: {record['nexus_stalls']} | Supply Blocked: {record['supply_blocked_s']}s")
                 print(f"  Mop-Up Stall / Opponent Defeated: {record['mop_up_stall']} / {record['opponent_functionally_defeated']}")
                 print(f"  Workers @ 5:00: {record['workers_5min']}")
                 print(f"  Unspent Resources @ 7:00: {record['unspent_7min']}")
