@@ -4,6 +4,12 @@
 
 A Protoss bot for StarCraft II, written in Python on [python-sc2](https://github.com/BurnySc2/python-sc2). The bot's class is called `AlphaStarWannabe`. It follows hand-written rules and uses no machine learning.
 
+**[Watch it come back from behind and win](https://connorryan.dev/zetastar/)** in an interactive replay of a real game against the built-in VeryHard AI.
+
+![A map of the game at 7:25, with ZetaStar's buildings in yellow and the AI's in red, above a chart where the AI's army value collapses](docs/replay.png)
+
+*The same game at 7:25, drawn from its replay file. The chart shows the value of each army, and the AI's has just collapsed.*
+
 ## How it works
 
 Each game step, the bot runs five managers:
@@ -18,7 +24,7 @@ Each game step, the bot runs five managers:
 
 ## Results
 
-In the latest saved three-game run against the built-in VeryHard AI on Honorgrounds LE, it beat Protoss and Zerg and lost to Terran. Across all 20 saved replays, from many versions of the bot, it has 5 wins, 14 losses and a tie.
+In the latest saved three-game run against the built-in VeryHard AI on Honorgrounds LE, it beat Protoss and Zerg and lost to Terran. Across all 20 saved replays, from many versions of the bot, it has 5 wins, 14 losses and a tie. VeryHard is the toughest built-in AI that doesn't cheat.
 
 ## Run it
 
@@ -40,3 +46,7 @@ The tests use mocks, so they don't need the game installed.
 ```
 uv run python -m unittest test_managers test_sc2_path
 ```
+
+## More
+
+ZetaStar is by [Connor Ryan](https://connorryan.dev).
