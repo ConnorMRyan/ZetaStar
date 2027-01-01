@@ -1,5 +1,7 @@
 # ZetaStar
 
+[![Tests](https://github.com/ConnorMRyan/ZetaStar/actions/workflows/tests.yml/badge.svg)](https://github.com/ConnorMRyan/ZetaStar/actions/workflows/tests.yml)
+
 A Protoss bot for StarCraft II, written in Python on [python-sc2](https://github.com/BurnySc2/python-sc2). The bot's class is called `AlphaStarWannabe`. It follows hand-written rules and uses no machine learning.
 
 ## How it works
